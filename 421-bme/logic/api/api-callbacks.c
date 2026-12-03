@@ -9,13 +9,16 @@
 #include "platform/platform.h"
 #include "bme280-driver.h"
 
-bme280_status_t status = 0;
+static bme280_status_t status = 0;
 static platform_bme_bus_t bus = {.address = 0x76};
 
 static bme280_t sensor = {
     .interface = &bus,
     .read = platform_bme_read,
     .log = platform_bme_log,
+    .write = platform_bme_write,
+    .time_us = platform_time_us,
+
 };
 
 
@@ -196,10 +199,67 @@ static void read_regs(const command_t *command)
 
 }
 
+static void write_reg(const command_t *command)
+{
+
+    uint8_t reg = 0;
+    uint8_t data = 0;
+
+    if (command->argc != 2 || !read_byte(command->argv[0], &reg) || !read_byte(command->argv[1], &data))
+    {
+        printf("BME280_BAD_ARGUMENT\n");
+        return;
+    }
+
+    
+    status = bme280_write_reg(&sensor, reg, data);
+    printf("%s\n", status_name(status));
+
+
+    // принять ровно два аргумента — номер регистра и значение
+    // разобрать оба через read_byte(), при ошибке напечатать BME280_BAD_ARGUMENT и выйти
+    // напечатать имя статуса bme280_write_reg()
+}
+
+static void bme_raw(const command_t *command)
+{
+    bme280_raw_t raw;
+
+    if (command->argc != 0) 
+    {
+        printf("BME280_BAD_ARGUMENT\n");
+        return;
+    }
+
+    status = bme280_measure_raw(&sensor, &raw);
+
+    // без аргументов вызвать bme280_measure_raw(), иначе BME280_BAD_ARGUMENT
+    // напечатать имя статуса, при BME280_OK три отсчёта через пробел
+    // в порядке температура, давление, влажность
+
+    printf("%s", status_name(status));
+    
+    if(status == BME280_OK)
+    {
+      printf(" %u %u %u\n", (unsigned) raw.temperature, (unsigned) raw.pressure, (unsigned) raw.humidity);
+     }
+    else
+    {
+        printf("\n");
+    }
+
+
+}
+
+     
+
+
 const api_command_t api_commands[] = {
     {"bme_init", "[address]", bme_init},
     {"bme_id", "check chip ID", bme_id},
     {"read_regs", "<register> <count>", read_regs},
+    {"write_reg", "<register> <value>", write_reg},
+    {"bme_raw", "raw T, P and H", bme_raw},
 };
 
 const uint32_t api_command_count = sizeof(api_commands) / sizeof(api_commands[0]);
