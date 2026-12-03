@@ -1,4 +1,4 @@
-![](https://github.com/EzhovIgor-prog/es-student/actions/workflows/check-4-1-1.yml/badge.svg)
+![](https://github.com/EzhovIgor-prog/es-student/actions/workflows/check-4-2-1.yml/badge.svg)
 
 # es-student
 
@@ -24,3 +24,5 @@
 В Actions появился прогон 4.1.3 Ведомое устройство на втором ядре с зелёной галочкой.
 В Actions появился прогон 4.1.4 Доступ к ведомому устройству по I²C с зелёной галочкой.
 В Actions появился прогон 4.1.5 Доступ к ведомому устройству по SPI с зелёной галочкой.
+
+В Actions появился прогон 4.2.1 Инициализация драйвера BME280 с зелёной галочкой.
