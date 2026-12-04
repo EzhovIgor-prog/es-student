@@ -9,9 +9,14 @@
 #include "platform/platform.h"
 #include "bme280-driver.h"
 #include <inttypes.h>
+#include "logic/logic.h"
 
 
-static bme280_status_t status = 0;
+static bool telemetry_needs_init = true;
+static uint32_t period_ms = 0;
+static uint64_t next_poll_us;
+
+//static bme280_status_t status = 0;
 static platform_bme_bus_t bus = {.address = 0x76};
 
 static bme280_t sensor = {
@@ -122,13 +127,15 @@ static void bme_init(const command_t *command)
     }
 
     ptr->address = adressI2C;
-    status = bme280_init(&sensor);
+    bme280_status_t status = bme280_init(&sensor);
+
+    telemetry_needs_init = status != BME280_OK;
 
     if((status == BME280_IO_ERROR) && (sensor.log != NULL))
     {
 
-        printf("Не удалось прочитать регистр ID\n");
-
+        //printf("Не удалось прочитать регистр ID\n");
+        //puts(sensor.log);
     }
     printf("%s\n", status_name(status));
 }
@@ -147,7 +154,7 @@ static void bme_id(const command_t *command)
         return;
     }
 
-    status = bme280_check_id(&sensor);
+    bme280_status_t status = bme280_check_id(&sensor);
     printf("%s\n", status_name(status));
 }
 
@@ -172,7 +179,7 @@ static void read_regs(const command_t *command)
     // при BME280_OK напечатать каждый байт через " 0x%02X"
     uint8_t buffer[256];
 
-    status = bme280_read_reg(&sensor, reg, buffer, length);
+    bme280_status_t status = bme280_read_reg(&sensor, reg, buffer, length);
 
     printf("%s", status_name(status));
     
@@ -201,6 +208,8 @@ static void read_regs(const command_t *command)
 
 }
 
+
+
 static void write_reg(const command_t *command)
 {
 
@@ -214,7 +223,7 @@ static void write_reg(const command_t *command)
     }
 
     
-    status = bme280_write_reg(&sensor, reg, data);
+    bme280_status_t status = bme280_write_reg(&sensor, reg, data);
     printf("%s\n", status_name(status));
 
 
@@ -222,6 +231,9 @@ static void write_reg(const command_t *command)
     // разобрать оба через read_byte(), при ошибке напечатать BME280_BAD_ARGUMENT и выйти
     // напечатать имя статуса bme280_write_reg()
 }
+
+
+
 
 static void bme_raw(const command_t *command)
 {
@@ -233,7 +245,7 @@ static void bme_raw(const command_t *command)
         return;
     }
 
-    status = bme280_measure_raw(&sensor, &raw);
+    bme280_status_t status = bme280_measure_raw(&sensor, &raw);
 
     // без аргументов вызвать bme280_measure_raw(), иначе BME280_BAD_ARGUMENT
     // напечатать имя статуса, при BME280_OK три отсчёта через пробел
@@ -282,6 +294,50 @@ static void measure(const command_t *command)
     print_sample(status, &sample);
 }
 
+static void bme_tm(const command_t *command)
+{
+    uint32_t requested;
+    
+    if (command->argc != 1 || !read_decimal(command->argv[0],UINT32_MAX, &requested))
+    {
+        printf("BME280_BAD_ARGUMENT\n");
+        return;
+    }
+
+    // разобрать один аргумент через read_decimal() с пределом UINT32_MAX
+    // при ошибке напечатать BME280_BAD_ARGUMENT и оставить прежний период
+
+    period_ms = requested;
+    next_poll_us = platform_time_us(NULL) + (uint64_t)period_ms * 1000;
+    puts("BME280_OK");
+}
+
+   
+void logic_handle(void)
+{
+    // при нулевом периоде вернуться
+    if(!period_ms) return;
+
+    uint64_t now = platform_time_us(NULL);
+    // если срок next_poll_us не наступил, вернуться
+    if(now < next_poll_us) return;
+
+    next_poll_us = now + (uint64_t)period_ms * 1000;
+    // опросить датчик, как в шаге 3
+
+    bme280_status_t status = BME280_OK;
+    if (telemetry_needs_init)
+        status = bme280_init(&sensor);
+
+    bme280_sample_t sample;
+    if (status == BME280_OK)
+        status = bme280_measure(&sensor, &sample);
+
+    telemetry_needs_init = status != BME280_OK;
+    printf("TM ");
+    print_sample(status, &sample);
+
+}
 
 
 
@@ -292,6 +348,7 @@ const api_command_t api_commands[] = {
     {"write_reg", "<register> <value>", write_reg},
     {"bme_raw", "raw T, P and H", bme_raw},
     {"measure", "T, P and H", measure},
+    {"bme_tm", "<period_ms>", bme_tm},
 };
 
 const uint32_t api_command_count = sizeof(api_commands) / sizeof(api_commands[0]);
