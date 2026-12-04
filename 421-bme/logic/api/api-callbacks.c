@@ -8,6 +8,8 @@
 #include <string.h>
 #include "platform/platform.h"
 #include "bme280-driver.h"
+#include <inttypes.h>
+
 
 static bme280_status_t status = 0;
 static platform_bme_bus_t bus = {.address = 0x76};
@@ -251,7 +253,36 @@ static void bme_raw(const command_t *command)
 
 }
 
-     
+static void print_sample(bme280_status_t status, const bme280_sample_t *sample)
+{
+    printf("%s", status_name(status));
+    if (status == BME280_OK)
+    {
+        int32_t t = sample->temperature_centi_c;
+        uint32_t magnitude = (uint32_t)(t < 0 ? -(int64_t)t : t);
+        uint32_t h = sample->humidity_milli_pct;
+
+        printf(" %s%" PRIu32 ".%02" PRIu32 " °C, %" PRIu32
+               " Pa, %" PRIu32 ".%03" PRIu32 " %%RH",
+               t < 0 ? "-" : "", magnitude / 100, magnitude % 100,
+               sample->pressure_pa, h / 1000, h % 1000);
+    }
+
+    puts("");
+}
+
+
+static void measure(const command_t *command)
+{
+    bme280_sample_t sample;
+    // без аргументов вызвать bme280_measure(), иначе BME280_BAD_ARGUMENT
+    // напечатать результат через print_sample()
+
+    bme280_status_t status = bme280_measure(&sensor, &sample);
+    print_sample(status, &sample);
+}
+
+
 
 
 const api_command_t api_commands[] = {
@@ -260,6 +291,7 @@ const api_command_t api_commands[] = {
     {"read_regs", "<register> <count>", read_regs},
     {"write_reg", "<register> <value>", write_reg},
     {"bme_raw", "raw T, P and H", bme_raw},
+    {"measure", "T, P and H", measure},
 };
 
 const uint32_t api_command_count = sizeof(api_commands) / sizeof(api_commands[0]);

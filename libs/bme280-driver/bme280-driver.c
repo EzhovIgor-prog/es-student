@@ -76,60 +76,6 @@ bme280_status_t bme280_check_id(bme280_t *sensor)
 
 
 
-bme280_status_t bme280_init(bme280_t *sensor)
-{
-    
-        if (sensor == NULL || sensor->read == NULL || sensor->write == NULL || sensor->time_us == NULL)
-        return BME280_BAD_ARGUMENT;
-
-    // сбросить _init и ready
-        sensor->_init = false;
-        sensor->ready = false;
-
-
-    bme280_status_t status = check_id(sensor);
-
-    if(status != BME280_OK) 
-    {
-        sensor->log(sensor->interface, "Не удалось прочитать регистр ID");
-        return status;
-    }
-    
-   
-    if(!write_byte(sensor, REG_RESET, SOFT_RESET)) return BME280_IO_ERROR;
-
-    status =  wait_ready(sensor, true);
-
-    if(status != BME280_OK) return status;
-   
-    if(!write_byte(sensor, REG_CONFIG, 0x00)) return BME280_IO_ERROR;
-    if(!write_byte(sensor, REG_CTRL_HUM, OSRS_X1)) return BME280_IO_ERROR;
-    if(!write_byte(sensor, REG_CTRL_MEAS, CTRL_MEAS_X1)) return BME280_IO_ERROR;
-
-    sensor->_init = true;
-    sensor->ready = true;
-    return BME280_OK;
-
-}
-
-
- // сохранить проверки и диагностику из п4.2.1, теперь обязательны ещё write и time_us
-    // при ошибке проверки ID сразу вернуть её статус
-    // при успешной проверке ID продолжить с обоими признаками сброшенными
-
-    // записать SOFT_RESET в REG_RESET через write_byte()
-    // дождаться готовности через wait_ready(sensor, true), при ошибке вернуть её статус
-
-    // записать 0x00 в REG_CONFIG, OSRS_X1 в REG_CTRL_HUM и CTRL_MEAS_X1 в REG_CTRL_MEAS
-    // при любом неудачном обмене вернуть BME280_IO_ERROR
-
-    //sensor->_init = true;
-    //sensor->ready = true;
-    //return BME280_OK;
-
-
-
-
 
 
 
@@ -182,36 +128,113 @@ bme280_status_t bme280_write_reg(bme280_t *sensor, uint8_t reg, uint8_t value)
     return BME280_OK;
 }
 
-// bme280_measure_raw() и bme280_measure() устроены так же, как bme280_write_reg()
 
-/*
-bme280_status_t bme280_measure_raw(bme280_t *sensor, bme280_raw_t *out)
+
+static int32_t compensate_temperature(uint32_t adc, const bme280_calibration_t *cal,
+                                      int32_t *t_fine)
 {
+    int64_t linear_delta = (int64_t)(adc >> 3) - 2 * cal->dig_T1;
+    int64_t quadratic_delta = (int64_t)(adc >> 4) - cal->dig_T1;
+    int64_t linear = (linear_delta * cal->dig_T2) >> 11;
+    int64_t quadratic = (quadratic_delta * quadratic_delta) >> 12;
+    quadratic = (quadratic * cal->dig_T3) >> 14;
 
-   if (sensor == NULL)
-        return BME280_BAD_ARGUMENT;
+    *t_fine = (int32_t)(linear + quadratic);
 
-    if (!sensor->_init)
-        return BME280_NOT_INITIALIZED;
+    // Результат Bosch в сотых долях °C.
+    int32_t temperature_centi_c = (*t_fine * 5 + 128) >> 8;
 
-    return BME280_UNIMPLEMENTED;
-
-
-
+    // Поле temperature_centi_c использует те же единицы.
+    return temperature_centi_c;
 }
-*/
 
-bme280_status_t bme280_measure(bme280_t *sensor, bme280_sample_t *out)
+
+static uint32_t compensate_pressure(uint32_t adc, int32_t t_fine,
+                                    const bme280_calibration_t *cal)
 {
+    int64_t temperature_offset = (int64_t)t_fine - 128000;
+    int64_t temperature_squared = temperature_offset * temperature_offset;
 
-   if (sensor == NULL)
-        return BME280_BAD_ARGUMENT;
+    int64_t offset = temperature_squared * cal->dig_P6;
+    offset += temperature_offset * cal->dig_P5 * (1LL << 17);
+    offset += cal->dig_P4 * (1LL << 35);
 
-    if (!sensor->_init)
-        return BME280_NOT_INITIALIZED;
+    int64_t divisor = (temperature_squared * cal->dig_P3) >> 8;
+    divisor += temperature_offset * cal->dig_P2 * (1LL << 12);
+    divisor = (((1LL << 47) + divisor) * cal->dig_P1) >> 33;
+    if (divisor == 0)
+        return 0;
 
-    return BME280_UNIMPLEMENTED;
+    int64_t pressure = (1LL << 20) - adc;
+    pressure = ((pressure * (1LL << 31) - offset) * 3125) / divisor;
+
+    int64_t scaled_pressure = pressure >> 13;
+    int64_t quadratic = (cal->dig_P9 * scaled_pressure * scaled_pressure) >> 25;
+    int64_t linear = (cal->dig_P8 * pressure) >> 19;
+
+    // Результат Bosch в формате Q24.8. Значение 256 соответствует 1 Па.
+    uint32_t pressure_q24_8 = (uint32_t)(((pressure + quadratic + linear) >> 8)
+                                       + cal->dig_P7 * 16);
+
+    // Переводим в целые паскали. Половина делителя нужна для округления.
+    return (uint32_t)(((uint64_t)pressure_q24_8 + 128) / 256);
 }
+
+
+static uint32_t compensate_humidity(uint16_t adc, int32_t t_fine,
+                                    const bme280_calibration_t *cal)
+{
+    int64_t temperature_offset = (int64_t)t_fine - 76800;
+    int64_t adjusted_adc = (int64_t)adc * (1LL << 14);
+    adjusted_adc -= cal->dig_H4 * (1LL << 20);
+    adjusted_adc -= cal->dig_H5 * temperature_offset;
+    adjusted_adc = (adjusted_adc + 16384) >> 15;
+
+    int64_t factor_h6 = (temperature_offset * cal->dig_H6) >> 10;
+    int64_t factor_h3 = ((temperature_offset * cal->dig_H3) >> 11) + 32768;
+    int64_t gain = (factor_h6 * factor_h3) >> 10;
+    gain = ((gain + 2097152) * cal->dig_H2 + 8192) >> 14;
+
+    int64_t humidity = adjusted_adc * gain;
+    int64_t scaled_humidity = humidity >> 15;
+    int64_t quadratic = (((scaled_humidity * scaled_humidity) >> 7) * cal->dig_H1) >> 4;
+    humidity -= quadratic;
+
+    const int64_t humidity_max = 100LL << 22;
+    if (humidity < 0)
+        humidity = 0;
+    if (humidity > humidity_max)
+        humidity = humidity_max;
+
+    // Результат Bosch в формате Q22.10. Значение 1024 соответствует 1 %RH.
+    uint32_t humidity_q22_10 = (uint32_t)(humidity >> 12);
+
+    // Переводим в тысячные доли %RH и округляем.
+    return (humidity_q22_10 * 1000 + 512) / 1024;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 static uint32_t read_adc20(const uint8_t *bytes)
@@ -259,4 +282,145 @@ bme280_status_t bme280_measure_raw(bme280_t *sensor, bme280_raw_t *out)
     sensor->ready = true;
     return BME280_OK;
 }
+
+
+
+bme280_status_t bme280_measure(bme280_t *sensor, bme280_sample_t *out)
+{
+    // проверить sensor и _init, как в п4.2.1, затем проверить out
+
+     if (sensor == NULL || out == NULL)
+        return BME280_BAD_ARGUMENT;
+
+    if (!sensor->_init)
+        return BME280_NOT_INITIALIZED;
+
+
+    bme280_raw_t raw;
+    
+    // вызвать bme280_measure_raw() один раз, при ошибке вернуть её статус
+    bme280_status_t status = bme280_measure_raw(sensor, &raw);
+    if(status != BME280_OK) return status;
+    
+    const bme280_calibration_t *cal = &sensor->calibration;
+    int32_t t_fine;
+    int32_t temperature_centi_c = compensate_temperature(raw.temperature, cal, &t_fine);
+
+    *out = (bme280_sample_t){
+        .temperature_centi_c = temperature_centi_c,
+        .pressure_pa = compensate_pressure(raw.pressure, t_fine, cal),
+        .humidity_milli_pct = compensate_humidity(raw.humidity, t_fine, cal),
+    };
+    return BME280_OK;
+}
+
+
+
+
+
+static uint16_t le16(const uint8_t *bytes)
+{
+    return (uint16_t)bytes[0] | (uint16_t)bytes[1] << 8;
+}
+
+
+
+
+static int16_t signed_field(uint16_t value, uint16_t sign)
+{
+    return (int16_t)((int32_t)(value ^ sign) - sign);
+}
+
+
+
+
+static bool read_calibration(bme280_t *sensor, bme280_calibration_t *out)
+{
+    uint8_t tp[26], h[7];
+    // прочитать 26 байтов с REG_CAL_TP_H1 в tp и 7 байтов с REG_CAL_H2_H6 в h
+    // передать sensor->interface первым аргументом обоих вызовов read
+    // при сбое любого чтения вернуть false
+
+    if (!sensor->read(sensor->interface, REG_CAL_TP_H1, tp, sizeof tp)) return BME280_IO_ERROR;
+    if (!sensor->read(sensor->interface, REG_CAL_H2_H6, h, sizeof h)) return BME280_IO_ERROR;
+
+    *out = (bme280_calibration_t){
+        .dig_T1 = le16(tp),
+        .dig_T2 = signed_field(le16(tp + 2), 0x8000),
+
+        // остальные dig_T и dig_P по таблице 16, по два байта на коэффициент
+        .dig_T3 = signed_field(le16(tp + 4), 0x8000),
+        .dig_P1 = le16(tp + 6),
+        .dig_P2 = signed_field(le16(tp + 8), 0x8000),
+        .dig_P3 = signed_field(le16(tp + 10), 0x8000),
+        .dig_P4 = signed_field(le16(tp + 12), 0x8000),
+        .dig_P5 = signed_field(le16(tp + 14), 0x8000),
+        .dig_P6 = signed_field(le16(tp + 16), 0x8000),
+        .dig_P7 = signed_field(le16(tp + 18), 0x8000),
+        .dig_P8 = signed_field(le16(tp + 20), 0x8000),
+        .dig_P9 = signed_field(le16(tp + 22), 0x8000),
+
+        .dig_H1 = tp[25],
+        // dig_H2 и dig_H3 по таблице 16
+        .dig_H2 = signed_field(le16(h), 0x8000),
+        .dig_H3 = h[2],
+        .dig_H4 = signed_field((uint16_t)h[3] << 4 | (h[4] & 0x0F), 0x800),
+        .dig_H5 = signed_field((uint16_t)h[5] << 4 | (h[4] >> 4), 0x800),
+        .dig_H6 = (int8_t)signed_field(h[6], 0x80),
+    };
+    return true;
+}
+
+
+
+bme280_status_t bme280_init(bme280_t *sensor)
+{
+    
+        if (sensor == NULL || sensor->read == NULL || sensor->write == NULL || sensor->time_us == NULL)
+        return BME280_BAD_ARGUMENT;
+
+    // сбросить _init и ready
+        sensor->_init = false;
+        sensor->ready = false;
+
+
+    bme280_status_t status = check_id(sensor);
+
+    if(status != BME280_OK) 
+    {
+        sensor->log(sensor->interface, "Не удалось прочитать регистр ID");
+        return status;
+    }
+    
+   
+    if(!write_byte(sensor, REG_RESET, SOFT_RESET)) return BME280_IO_ERROR;
+
+    status =  wait_ready(sensor, true);
+
+    if(status != BME280_OK) return status;
+   
+    // после успешного ожидания готовности датчика
+    bme280_calibration_t calibration;
+
+    if (!read_calibration(sensor, &calibration))
+        return BME280_IO_ERROR;
+
+    // записать настройки каналов как в п4.2.2
+    // при ошибке записи вернуть BME280_IO_ERROR
+
+    if(!write_byte(sensor, REG_CONFIG, 0x00)) return BME280_IO_ERROR;
+    if(!write_byte(sensor, REG_CTRL_HUM, OSRS_X1)) return BME280_IO_ERROR;
+    if(!write_byte(sensor, REG_CTRL_MEAS, CTRL_MEAS_X1)) return BME280_IO_ERROR;
+
+
+    sensor->calibration = calibration;
+    // установить _init и ready, вернуть BME280_OK
+
+
+    sensor->_init = true;
+    sensor->ready = true;
+    return BME280_OK;
+
+}
+
 
