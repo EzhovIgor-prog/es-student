@@ -1,4 +1,4 @@
-![](https://github.com/EzhovIgor-prog/es-student/actions/workflows/check-4-3-1.yml/badge.svg)
+![](https://github.com/EzhovIgor-prog/es-student/actions/workflows/check-4-3-2.yml/badge.svg)
 
 
 # es-student
@@ -32,3 +32,4 @@
 В Actions появился прогон 4.2.4 Телеметрия BME280 с зелёной галочкой.
 
 В Actions появился прогон 4.3.1 Подключение ILI9341 с зелёной галочкой.
+В Actions появился прогон 4.3.2 Драйвер ILI9341 с зелёной галочкой.
