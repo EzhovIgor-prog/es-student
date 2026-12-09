@@ -1,93 +1,119 @@
 #include "stdio-text-protocol/stdio-text-protocol.h"
 
-#include <stddef.h>
 #include <stdio.h>
 #include "pico/stdlib.h"
 
 static char line[STDIO_TEXT_PROTOCOL_LINE_SIZE];
-static uint32_t stringLength;
-static bool oversize;
+static uint32_t line_length;
+static bool line_overflow;
 static command_t command;
 
 void stdio_text_protocol_init(void)
 {
-    stringLength = 0;
-    oversize = false;
-    command = (command_t){0};
+    line_length = 0;
+    line_overflow = false;
 }
 
-static const command_t *split_line(void)
-{
-    command = (command_t){.truncated = oversize};
-    char *cursor = line;
-    while (*cursor != '\0')
-    {
-        if (*cursor == ' ')
-        {
-            *cursor++ = '\0';
-            continue;
-        }
-        if (command.name == NULL)
-        {
-            command.name = cursor;
-        }
-        else if (command.argc < STDIO_TEXT_PROTOCOL_MAX_ARGS)
-        {
-            command.argv[command.argc++] = cursor;
-        }
-        else
-        {
-            command.truncated = true;
-        }
-        while (*cursor != '\0' && *cursor != ' ')
-        {
-            cursor++;
-        }
-    }
-    return command.name != NULL || command.truncated ? &command : NULL;
-}
-
-const command_t *stdio_text_protocol_handle(void)
+const char *stdio_text_protocol_handle_line(bool *truncated)
 {
     int symbol = getchar_timeout_us(0);
+
     if (symbol == PICO_ERROR_TIMEOUT)
     {
         return NULL;
     }
+
     if (symbol == '\r' || symbol == '\n')
     {
-        if (stringLength == 0 && !oversize)
+        if (line_length == 0 && !line_overflow)
         {
             return NULL;
         }
-        line[stringLength] = '\0';
-        printf("\r\n");
-        const command_t *accepted = split_line();
-        stringLength = 0;
-        oversize = false;
-        return accepted;
+
+        printf("\n");
+        line[line_length] = '\0';
+        *truncated = line_overflow;
+        line_length = 0;
+        line_overflow = false;
+        return line;
     }
+
     if (symbol == 0x08 || symbol == 0x7f)
     {
-        if (stringLength != 0)
+        if (line_length > 0)
         {
-            stringLength--;
-            oversize = false;
+            line_length--;
+            line_overflow = false;
             printf("\b \b");
         }
         return NULL;
     }
-    if (symbol >= 0x20 && symbol <= 0x7e)
+
+    if (symbol < 0x20 || symbol > 0x7e)
     {
-        if (stringLength + 1 < STDIO_TEXT_PROTOCOL_LINE_SIZE)
+        return NULL;
+    }
+
+    if (line_length < STDIO_TEXT_PROTOCOL_LINE_SIZE - 1)
+    {
+        line[line_length] = (char)symbol;
+        line_length++;
+        putchar(symbol);
+    }
+    else
+    {
+        line_overflow = true;
+    }
+
+    return NULL;
+}
+
+static const command_t *read_command(bool keep_tail)
+{
+    bool overflow;
+    if (stdio_text_protocol_handle_line(&overflow) == NULL)
+        return NULL;
+
+    command = (command_t){.truncated = overflow};
+    char *word = line;
+    while (*word != '\0')
+    {
+        if (*word == ' ')
         {
-            line[stringLength++] = (char)symbol;
-            putchar(symbol);
+            ++word;
+            continue;
         }
+        if (command.name == NULL)
+            command.name = word;
+        else if (command.argc < STDIO_TEXT_PROTOCOL_MAX_ARGS)
+            command.argv[command.argc++] = word;
         else
         {
-            oversize = true;
+            command.truncated = true;
+            break;
+        }
+
+        while (*word != '\0' && *word != ' ')
+            ++word;
+        if (*word == ' ')
+        {
+            *word++ = '\0';
+            if (keep_tail && command.argc == STDIO_TEXT_PROTOCOL_MAX_ARGS)
+            {
+                command.tail = word;
+                break;
+            }
         }
     }
-    return NULL;
+    return command.name == NULL ? NULL : &command;
+}
+
+const command_t *stdio_text_protocol_handle(void)
+{
+    return read_command(false);
+}
+
+const command_t *stdio_text_protocol_handle_with_tail(void)
+{
+    return read_command(true);
 }
